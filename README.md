@@ -1,253 +1,55 @@
-# EnsembleTR-SSC
+# MGEnsembleTR
 
-EnsembleTR-SSC is an SSC tandem repeat genotyping fork of [Gymrek Lab’s EnsembleTR v1.0.1](https://github.com/gymrek-lab/EnsembleTR/tree/v1.0.1). It combines TR caller VCFs into consensus genotypes.
+Consensus tandem repeat genotyping and local VCF repair based on EnsembleTR. Reuses genotype votes and reduces per-sample allocations.
 
-Changes for SSC include:
+**The benchmark uses a fixed-order replay of a modified baseline.** Copy-number definitions differ from upstream, and a fresh run can choose different representative alleles.
 
-- Compute `NCOPY` from the length of each allele selected by the final `GT`, divided by `PERIOD` and rounded to two decimal places.
-- Build the consensus reference allele from the FASTA and account for flanking sequence when aligning caller alleles.
-- Remove unused alternate alleles and remap genotype indices to the final `ALT` list.
-- Repair overlapping or directly adjacent baseline records with compatible repeat motifs using `--baseline-vcf`.
+This repository builds on [gymrek-lab/EnsembleTR](https://github.com/gymrek-lab/EnsembleTR). See the [baseline documentation](https://github.com/MikeGong1/MGEnsembleTR/blob/f808bc5dcc1ebe2335a27a344bbb0150e323049b/README.md) and the [MG source revision](https://github.com/MikeGong1/MGEnsembleTR/tree/45fe72110eb43be8004e826da27604ce0437d1e3) for the two code snapshots.
 
-## Installation
+## What changed
 
-From an active Python environment:
+- [ensembletr/recordcluster.py](ensembletr/recordcluster.py) — Reuses votes and output representations for samples with identical genotype and quality inputs at a locus. Retains scalar scoring and editable sample views.
+- [ensembletr/overlap_repair.py](ensembletr/overlap_repair.py) — Limits work to the records involved in local repair.
+- [scripts/prepare_low_memory.py](scripts/prepare_low_memory.py) — Prepares a separate environment that defers statistical imports. Optional scripts/ensemble-pack uses the one-pass indexing support in MGHTSlib.
 
-```bash
-git clone https://github.com/MikeGong1/EnsembleTR-SSC.git
-cd EnsembleTR-SSC
-python -m pip install -e .
-EnsembleTR-SSC --version
-EnsembleTR-SSC --help
-```
+## Performance and memory
 
-The legacy `EnsembleTR` command runs the same implementation.
+The matched baseline is the existing repair-capable revision f808bc5. Three single-core runs on Xeon Platinum 8358 replayed identical inputs and graph order against archived outputs. The table covers process startup through VCF writing. Compression and indexing are excluded. The first optimized consensus run included a wait and was retained.
 
-## Usage
+These measurements come from development builds. Unless specified otherwise, elapsed time and peak RSS are medians across runs. A fresh build can differ with the compiler, linked libraries and input. Times are wall-clock seconds. Speedup is baseline time divided by MG time. Peak RSS is in MiB. Negative RSS changes indicate savings.
 
-### Repair overlapping or adjacent baseline loci
+| Workload | Baseline (s) | MG (s) | Speedup | Baseline RSS | MG RSS | RSS change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Consensus, eight windows | 118.3911 | 1.5066 | 78.58× | 112.52 | 68.09 | -39.5% |
+| Local repair, 62 input rows | 16.2488 | 0.4767 | 34.09× | 110.99 | 69.15 | -37.7% |
 
-Use the original, position-sorted EnsembleTR VCF as the baseline, together with the
-same indexed caller VCFs and FASTA that produced it.
+## Result agreement and limits
 
-```bash
-EnsembleTR-SSC --baseline-vcf original.vcf.gz \
-  --vcfs gangstr.vcf.gz,hipstr.vcf.gz,eh.vcf.gz,advntr.vcf.gz \
-  --ref ref.fa --out overlap_repaired.vcf
-```
+Fixed-order replay matched VCF, stdout, diagnostics and applicable audit files. Compressed files and indexes also matched in the packaging check. Independent runs can resolve ties differently. Against upstream 1.0.0 and 1.0.1, 106 and 95 of 127 records differed respectively, including 81 and 85 with an NCOPY difference. Their single-run times were 123.266 s and 117.302 s with 111.94 and 112.06 MiB, versus 1.500 s and 67.81 MiB here. Those are different results, so no equivalent-output speedup is claimed against either upstream release.
 
-The baseline must be position-sorted. On each chromosome, records that overlap
-or directly abut (zero intervening bases) are grouped by compatible repeat
-motifs using the upstream IUPAC-aware motif comparison. Groups of two or more
-records are eligible. The caller matching step prefers exact boundaries and
-requires mutually unique matches between callers. Non-target data lines are
-copied verbatim. The audit file `<out>.overlap_audit.tsv` records the outcome
-for each target group. Use a new output path.
+The change in `NCOPY` predates the performance work. [Upstream 1.0.1](https://github.com/gymrek-lab/EnsembleTR/blob/dbda15bcf92c2416fb011d1337ddfead1b4d77b6/ensembletr/recordcluster.py) uses the contributing caller’s repeat count. [The modified definition](ensembletr/recordcluster.py#L825) divides the length of the final GT-selected consensus allele by PERIOD and rounds to two decimals. Padding a call to a common span can therefore change the reported count. In the [included test](ensembletr/tests/test_consensus_ncopy.py), a three-base motif and final lengths of 11 and 8 give 3.67 and 2.67 copies. The caller reports 3.0 and 2.0. The genotype remains 1/0. This difference persists with fixed allele order. The full-consensus comparison did not invoke the separate `--baseline-vcf` repair mode. The comparison does not assign a cause to every discordant row.
 
-The other sequence and genotype fixes apply to newly resolved rows only. Original
-rows retain their original REF, ALT, GT, NCOPY and all other fields, even if a
-legacy field differs from the repaired convention. The output header documents
-this. Use the intended baseline (e.g. already corrected fields if available).
+There is also an order-dependent choice. With one node per caller and no HipSTR node, [the resolver](ensembletr/recordcluster.py#L503-L512) takes the first node in the component. The representative supplies the flank-extension flag (EXP). Candidate deduplication also uses a [set](ensembletr/recordcluster.py#L1029). A fixed string hash seed alone did not stabilize the output. In eight launches of a synthetic case the optimized build produced five EXP orderings. In a separate three-round comparison with an earlier optimized build, some allele sequences and EXP values changed, but unordered NCOPY pairs, unordered GB pairs and missingness agreed. This check does not establish deterministic VCF output.
 
-### Generate a consensus from caller VCFs
+## Quick start
 
-Omit `--baseline-vcf` to process the caller inputs directly.
+Run these commands in an environment with the [upstream prerequisites](https://github.com/MikeGong1/MGEnsembleTR/blob/f808bc5dcc1ebe2335a27a344bbb0150e323049b/README.md). Replace example paths with your own.
 
 ```bash
-EnsembleTR-SSC --vcfs gangstr.vcf.gz,hipstr.vcf.gz --ref ref.fa --out output.vcf
+git clone --branch mg-optimized https://github.com/MikeGong1/MGEnsembleTR.git
+cd MGEnsembleTR
+python -m pip install .
+EnsembleTR --help
 ```
 
-Required parameters:
-* **`--vcfs <file.vcf,[file2.vcf]>`** Comma separated list of input VCF files
-* **`--ref`** Refererence genome (.fa)
-* **`--out`** Path to output VCF file
+[Build and usage notes](MG.md) · [Source changes](https://github.com/MikeGong1/MGEnsembleTR/compare/f808bc5dcc1ebe2335a27a344bbb0150e323049b...45fe72110eb43be8004e826da27604ce0437d1e3)
 
-## File formats
+## License
 
-### VCF (`--vcfs`)
-Both zipped and unzipped VCF files are accepted as input. EnsembleTR can currently process VCF files generated by [hipSTR](https://github.com/tfwillems/HipSTR), [GangSTR](https://github.com/gymreklab/GangSTR), [adVNTR](https://advntr.readthedocs.io/en/latest/#), and [ExpansionHunter](https://github.com/Illumina/ExpansionHunter).
+See the [upstream license](LICENSE). MITNC applies only to separately licensable original MG contributions, including the new documentation and benchmark commentary. Upstream materials, third-party components, and rights already granted remain governed by their existing terms. See [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MG.txt) for the exclusion and its scope.
 
-### FASTA Reference genome (`--ref`)
-You must input a reference genome in FASTA format. This must be the same reference build used for TR calling in input files.
+## Citation
 
-### VCF (`--out`)
-For more information on VCF file format, see the [VCF spec](http://samtools.github.io/hts-specs/VCFv4.2.pdf). The output VCF is not necessarily sorted, please use vcf-sort or other VCF sorting tools to sort the output before downstream analysis. EnsembleTR output VCF file contains several fields described below. 
+Please cite the original method and identify the software revision used in your analysis. For this MG source snapshot, cite [MikeGong1, MGEnsembleTR (2026), 45fe72110eb4](https://github.com/MikeGong1/MGEnsembleTR/tree/45fe72110eb43be8004e826da27604ce0437d1e3). [CITATION.cff](CITATION.cff) contains the software citation.
 
-#### INFO fields
-
-INFO fields contain aggregated statistics about each TR. The following custom fields are added:
-
-| **FIELD** | **DESCRIPTION** |
-|-----------|------------------|
-| START | Start position of the TR |
-| END | End position of the TR |
-| PERIOD | Length of the repeat unit |
-| RU | Repeat motif | 
-| METHODS| Methods that attempted to genotype this locus (AdVNTR, EH, HipSTR, GangSTR)| 
-
-Note that the RU shows the canonical sequence of the repeat unit, which is the first alphabetically out of all possible rotations on + and - strands of the sequence. e.g. "TG" canonical sequence is "AC". 
-#### FORMAT fields
-FORMAT fields contain information specific to each genotype call. The following custom fields are added:
-
-| **FIELD** | **DESCRIPTION** |
-|-----------|------------------|
-| GT | Genotype |
-| GB | Base pair difference from ref allele |
-| NCOPY | Genotype given in number of copies of the repeat motif |
-| EXP | Boolean showing if the genotype alleles were expanded |
-| SCORE | Score of the consensus call |
-| GTS | Method(s) that support the consensus call |
-| ALS | Number of times each bp difference was seen across all calls |
-| INPUTS | Raw calls | 
-
-Score is calculated by aggregating quality information from calls that are getting merged at each locus.
-
-## Using statSTR on EnsembleTR files
-
-You can use [statSTR](https://trtools.readthedocs.io/en/latest/source/statSTR.html) from [TRTools](https://trtools.readthedocs.io/en/latest/index.html) to compute various per-locus statistics for EnsembleTR .VCF files.
-
-For example, to compute per-locus allele frequency use the following command:
-
-```
-statSTR --vcf EnsembleTR_file.vcf.gz
-        --vcftype hipstr
-        --afreq
-        --out EnsembleTR_per_locus_allele_frequency
-```
-
-# EnsembleTR data releases
-
-Archived datasets, including the Version II calls and other versions of haplotype panel files can be found [here](archive_ensembletr_datasets.md).
-
-## Version II of EnsembleTR calls on samples from 1000 Genomes Project and H3Africa
-
-Chromosome 1 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr1_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr1_filtered.vcf.gz.tbi)
-
-Chromosome 2 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr2_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr2_filtered.vcf.gz.tbi)
-
-Chromosome 3 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr3_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr3_filtered.vcf.gz.tbi)
-
-Chromosome 4 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr4_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr4_filtered.vcf.gz.tbi)
-
-Chromosome 5 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr5_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr5_filtered.vcf.gz.tbi)
-
-Chromosome 6 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr6_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr6_filtered.vcf.gz.tbi)
-
-Chromosome 7 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr7_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr7_filtered.vcf.gz.tbi)
-
-Chromosome 8 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr8_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr8_filtered.vcf.gz.tbi)
-
-Chromosome 9 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr9_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr9_filtered.vcf.gz.tbi)
-
-Chromosome 10 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr10_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr10_filtered.vcf.gz.tbi)
-
-Chromosome 11 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr11_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr11_filtered.vcf.gz.tbi)
-
-Chromosome 12 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr12_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr12_filtered.vcf.gz.tbi)
-
-Chromosome 13 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr13_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr13_filtered.vcf.gz.tbi)
-
-Chromosome 14 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr14_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr14_filtered.vcf.gz.tbi)
-
-Chromosome 15 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr15_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr15_filtered.vcf.gz.tbi)
-
-Chromosome 16 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr16_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr16_filtered.vcf.gz.tbi)
-
-Chromosome 17 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr17_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr17_filtered.vcf.gz.tbi)
-
-Chromosome 18 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr18_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr18_filtered.vcf.gz.tbi)
-
-Chromosome 19 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr19_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr19_filtered.vcf.gz.tbi)
-
-Chromosome 20 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr20_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr20_filtered.vcf.gz.tbi)
-
-Chromosome 21 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr21_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr21_filtered.vcf.gz.tbi)
-
-Chromosome 22 [VCF file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr22_filtered.vcf.gz) and [tbi file](https://ensemble-tr.s3.us-east-2.amazonaws.com/add-vntrs/ensemble_chr22_filtered.vcf.gz.tbi)
-
-## Version IV of reference SNP+TR haplotype panel for imputation of TR variants
-
-These files contain:
-* [Phased SNP and indel variants](http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/) of 3,202 samples from the 1000 Genomes Project (1kGP).
-* TRs phased/imputed from 3,202 1kGP samples based on EnsembleTR calls.
-
-There are in total 1,070,762 TRs and 70,692,015 SNPs/indels.
-
-All the coordinates are based on **hg38** human reference genome.
-
-These files contain the same data as [Version II](archive_ensembletr_datasets.md), with the following updates to facilitate use in downstream imputation pipelines:
-
-1. Remove TRs for which the REF allele does not match the expected sequence based on CHR:POS
-2. For each TR, remove alelles with 0 count.
-    * If reference allele have 0 count, keep the reference alleles.
-3. Remove TRs which have more than 100 alleles.
-4. Remove TRs which have less than 2 alleles.
-5. Remove the DS/GP fields which are large and not used by downstream steps.
-6. Add unique IDs for each TR of the format EnsTR:CHROM:POS. For TRs with the same CHR:POS, add the duplicate number of the TR following format: EnsTR:CHROM:POS:Duplicate_num. Duplicated loci with identical alleles are removed.
-7. Add VT field, set to VT=TR for TRs and VT=OTHER for other variant types
-8. Add the bref format files which have the same information as the VCFs but can improve Beagle imputation performance.
-
-All file description and download links can be found [here](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_4_readme.txt). Data and links for each chromosome for the Verson IV panel are also provided below. 
-
-Chromosome 1 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr1.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr1.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr1.bref3)] SNPs/indels=5,759,060 TRs=92,378
-
-Chromosome 2 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr2.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr2.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr2.bref3)] SNPs/indels=6,088,598 TRs=91,137
-
-Chromosome 3 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr3.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr3.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr3.bref3)] SNPs/indels=4,983,185 TRs=75,243
-
-Chromosome 4 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr4.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr4.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr4.bref3)] SNPs/indels=4,875,465 TRs=69,327
-
-Chromosome 5 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr5.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr5.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr5.bref3)] SNPs/indels=4,536,819 TRs=66,492
-
-Chromosome 6 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr6.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr6.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr6.bref3)] SNPs/indels=4,315,217 TRs=65,940
-
-Chromosome 7 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr7.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr7.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr7.bref3)] SNPs/indels=4,137,254 TRs=59,422
-
-Chromosome 8 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr8.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr8.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr8.bref3)] SNPs/indels=3,886,222 TRs=55,144
-
-Chromosome 9 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr9.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr9.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr9.bref3)] SNPs/indels=3,165,513 TRs=44,189
-
-Chromosome 10 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr10.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr10.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr10.bref3)] SNPs/indels=3,495,473 TRs=51,640
-
-Chromosome 11 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr11.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr11.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr11.bref3)] SNPs/indels=3,423,341 TRs=49,603
-
-Chromosome 12 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr12.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr12.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr12.bref3)] SNPs/indels=3,332,788 TRs=55,887
-
-Chromosome 13 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr13.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr13.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr13.bref3)] SNPs/indels=2,509,179 TRs=35,720
-
-Chromosome 14 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr14.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr14.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr14.bref3)] SNPs/indels=2,290,400 TRs=36,203
-
-Chromosome 15 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr15.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr15.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr15.bref3)] SNPs/indels=2,109,285 TRs=32,338
-
-Chromosome 16 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr16.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr16.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr16.bref3)] SNPs/indels=2,362,361 TRs=35,452
-
-Chromosome 17 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr17.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr17.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr17.bref3)] SNPs/indels=2,073,624 TRs=38,382
-
-Chromosome 18 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr18.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr18.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr18.bref3)] SNPs/indels=1,963,845 TRs=28,446
-
-Chromosome 19 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr19.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr19.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr19.bref3)] SNPs/indels=1,670,692 TRs=33,536
-
-Chromosome 20 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr20.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr20.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr20.bref3)] SNPs/indels=1,644,384 TRs=25,745
-
-Chromosome 21 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr21.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr21.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr21.bref3)] SNPs/indels=1,002,753 TRs=12,894
-
-Chromosome 22 [[VCF](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr22.vcf.gz)] [[tbi](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr22.vcf.gz.tbi)] [[bref](https://ensemble-tr.s3.us-east-2.amazonaws.com/ensembletr-refpanel-v4/ensembletr_refpanel_v4_chr22.bref3)] SNPs/indels=1,066,557 TRs=15,644
-
-### Usage
-
-Use [Beagle](https://faculty.washington.edu/browning/beagle/beagle.html) to impute TRs into SNP data:
-
-```
-java -Xmx4g -jar beagle.version.jar \
-            gt=SNPs_chr${chrom}.vcf.gz \
-            ref=ensembletr_refpanel_v4_chr${chrom}.bref3 \
-            out=imputed_TR_SNPs_chr${chrom}
-```
-
-We have tested this with Beagle jar file [beagle.27May24.118.jar](https://faculty.washington.edu/browning/beagle/beagle.27May24.118.jar). Earlier releases of Beagle 5.4 had problems imputing from this panel due to a file decompression issue.
-
-## Additional resources
-
-Per locus summary statistics can be downloaded from [here](https://ensemble-tr.s3.us-east-2.amazonaws.com/tables/repeat_tables.zip). Each table has information on coordinates, repeat unit sequence, and potential overlap with genes listed in GENCODE v22 for repeats in EnsembleTR catalog.
-
-Population-specific per locus statistics on allele frequency, heterozygosity, and the number of called samples can be found [here](https://ensemble-tr.s3.us-east-2.amazonaws.com/tables/afreq_tables.zip). Statistics are computed using statSTR from the TRTools package.
+- [A deep population reference panel of tandem repeat variation. Nature Communications, 2023](https://doi.org/10.1038/s41467-023-42278-3)
