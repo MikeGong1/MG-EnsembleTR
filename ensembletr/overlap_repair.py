@@ -1,4 +1,5 @@
 """Repair overlapping or adjacent compatible loci in an existing EnsembleTR VCF."""
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -40,7 +41,13 @@ class Row:
 
     @classmethod
     def parse(cls, line):
-        fields = line.rstrip("\r\n").split("\t", 8)
+        # Do not copy the (possibly megabytes of) sample columns to parse INFO.
+        stop = 0
+        for _ in range(8):
+            stop = line.find("\t", stop) + 1
+            if not stop:
+                break
+        fields = (line[:stop - 1] if stop else line.rstrip("\r\n")).split("\t")
         if len(fields) < 8 or not fields[3] or fields[3] == ".":
             raise ValueError("Invalid baseline VCF record")
         pos = int(fields[1])
@@ -99,7 +106,9 @@ def motif_groups(block):
         for j, (g_chrom, g_start, g_end, g_motif, indices) in enumerate(groups):
             if chrom != g_chrom:
                 continue
-            if not any(max(start, block[k].pos) <= min(end, block[k].end) + 1 for k in indices):
+            # A group grows only by touching or overlapping its current span,
+            # so there can be no gaps inside that span.
+            if max(start, g_start) > min(end, g_end) + 1:
                 continue
             equal, mutual = motif_match(motif, g_motif)
             if equal:
@@ -115,6 +124,9 @@ def repair_records(lines, output, audit, repair):
     """Repair overlapping/adjacent compatible motifs; preserve non-target rows."""
     audit.write("CHROM\tSTART\tEND\tRU\tOLD_N\tNEW_N\tSTATUS\tREASON\n")
     for block in interval_blocks(lines):
+        if len(block) == 1:
+            output.write(block[0].line)
+            continue
         groups = motif_groups(block)
         replacements = {}
         for j, (chrom, start, end, motif, indices) in enumerate(groups):
@@ -157,15 +169,15 @@ def add_counts(line, count_fields, sample_count):
         raise Unresolved("replacement sample columns differ from baseline")
     nalt = 0 if fields[4] == "." else len(fields[4].split(","))
     counts = [0] * (nalt + 1)
-    for sample in fields[9:]:
-        gt = sample.split(":", 1)[0].replace("|", "/")
-        for a in gt.split("/"):
+    genotypes = Counter(sample.partition(":")[0] for sample in fields[9:])
+    for gt, frequency in genotypes.items():
+        for a in gt.replace("|", "/").split("/"):
             if a == ".":
                 continue
             i = int(a)
             if not 0 <= i <= nalt:
                 raise Unresolved("replacement GT index out of bounds")
-            counts[i] += 1
+            counts[i] += frequency
     an = sum(counts)
     info = []
     if "AN" in count_fields:
@@ -179,7 +191,7 @@ def add_counts(line, count_fields, sample_count):
     return "\t".join(fields) + "\n"
 
 
-def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=()):
+def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=(), columns=None):
     from . import recordcluster, vcfio
 
     chrom = old[0].chrom
@@ -187,10 +199,11 @@ def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=
     max_end = max(r.end for r in old)
     records = []
     for reader, vcftype in readers:
+        sample_order = reader.samples if columns is None else columns[vcftype]
         for raw in reader(f"{chrom}:{max(1, min_start - 1)}-{max_end + 1}"):
             if raw.CHROM != chrom:
                 continue
-            r = recordcluster.RecordObj(raw, vcftype, reader.samples)
+            r = recordcluster.RecordObj(raw, vcftype, sample_order)
             if (any(max(r.pos, o.pos) <= min(r.end, o.end) + 1 for o in old)
                     and motif_match(r.motif, motif)[0]
                     and not any(motif_match(r.motif, previous)[0] for previous in earlier)):
@@ -215,6 +228,7 @@ def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=
 
 def run(args, fasta):
     import cyvcf2
+    from .recordcluster import SampleColumns
     from trtools.utils import tr_harmonizer as trh
 
     baseline, out = Path(args.baseline_vcf), Path(args.out)
@@ -253,6 +267,7 @@ def run(args, fasta):
                     raise ValueError(f"Caller sample set does not contain the baseline samples: {path}")
             if len({kind for _, kind in readers}) != len(readers):
                 raise ValueError("Provide one VCF per caller")
+            sample_orders = {kind: SampleColumns(reader.samples, samples) for reader, kind in readers}
             with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
                 data_tmp, audit_tmp = Path(tmp) / "result.vcf", Path(tmp) / "audit.tsv"
                 with data_tmp.open("w", encoding="utf-8", newline="") as output, audit_tmp.open("w", encoding="utf-8", newline="") as log:
@@ -260,7 +275,8 @@ def run(args, fasta):
                     output.write('##EnsembleTR_overlap_repair="Overlapping or adjacent (0bp gap) IUPAC-compatible RU using exact-first mutual-unique grouping; unchanged data lines retained; new NCOPY is GT-selected length/PERIOD"\n')
                     output.write(line)
                     repair_records(source, output, log,
-                                   lambda old, motif, earlier: repair_component(old, readers, samples, fasta, count_fields, motif, earlier))
+                                   lambda old, motif, earlier: repair_component(
+                                       old, readers, samples, fasta, count_fields, motif, earlier, sample_orders))
                 # Link completed files without overwriting existing outputs.
                 os.link(audit_tmp, audit)
                 try:

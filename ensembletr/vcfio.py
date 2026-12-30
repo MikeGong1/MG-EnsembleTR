@@ -81,20 +81,21 @@ class Readers:
         self.vcfwrappers = []
         self.samples = []
 
-        # first pass, determine shared samples across all vcf files
+        # Select samples on the open readers before iteration. htslib keeps
+        # each file's order, which need not be the consensus column order.
         for invcf in vcfpaths:
             vcffile = cyvcf2.VCF(invcf)
-            hm = trh.TRRecordHarmonizer(vcffile)
+            kind = trh.TRRecordHarmonizer(vcffile).vcftype
+            self.vcfwrappers.append(VCFWrapper(vcffile, kind))
             if len(self.samples) == 0:
                 self.samples = vcffile.samples
             else:
-                # setting sample list to overlap of sample lists
                 self.samples = list(set(self.samples).intersection(set(vcffile.samples)))
-        # Second pass, only load the shared samples
-        for invcf in vcfpaths:
-            vcffile = cyvcf2.VCF(invcf, samples = self.samples)
-            hm = trh.TRRecordHarmonizer(vcffile)
-            self.vcfwrappers.append(VCFWrapper(vcffile, hm.vcftype))
+        for wrapper in self.vcfwrappers:
+            reader = wrapper.vcfreader
+            if set(reader.samples) != set(self.samples):
+                reader.set_samples(self.samples)
+                wrapper.vcftype = trh.TRRecordHarmonizer(reader).vcftype
         # Get chroms and check if valid
         self.chroms = []
         for wrapp in self.vcfwrappers:
@@ -106,8 +107,15 @@ class Readers:
         # Load current records
         self.current_tr_records = []
         self.samples_list = []
+        self._columns = []
+        orders = {}
         for wrapper in self.vcfwrappers:
-            self.samples_list.append(wrapper.vcfreader.samples)
+            names = wrapper.vcfreader.samples
+            key = tuple(names)
+            if key not in orders:
+                orders[key] = recordcluster.SampleColumns(names, self.samples)
+            self.samples_list.append(orders[key].names)
+            self._columns.append(orders[key])
             try:
                 new_record = trh.HarmonizeRecord(wrapper.vcftype, next(wrapper.vcfreader))
                 self.current_tr_records.append(new_record)
@@ -132,7 +140,7 @@ class Readers:
 
         def stream(first, wrapper):
             previous = (-1, -1)
-            samples = wrapper.vcfreader.samples
+            samples = recordcluster.SampleColumns(wrapper.vcfreader.samples)
             first_records = () if first is None else (first.vcfrecord,)
             for record in itertools.chain(first_records, wrapper.vcfreader):
                 key = (rank[record.CHROM], record.POS)
@@ -265,8 +273,7 @@ class Readers:
             if self.is_min_pos_list[i]:
                 chrom = self.current_tr_records[i].vcfrecord.CHROM
                 start_pos = self.current_tr_records[i].vcfrecord.POS
-                end = start_pos + len(trh.HarmonizeRecord(self.vcfwrappers[i].vcftype,
-                                                          self.current_tr_records[i].vcfrecord).ref_allele)
+                end = start_pos + len(self.current_tr_records[i].ref_allele)
                 if end > end_pos:
                     end_pos = end
         return chrom, start_pos, end_pos
@@ -314,7 +321,7 @@ class Readers:
         for i in range(len(self.current_tr_records)):
             if self.is_overlap_min[i] and self.current_tr_records[i] is not None:
                 curr_ro = recordcluster.RecordObj(self.current_tr_records[i].vcfrecord, self.vcfwrappers[i].vcftype,
-                                                  self.samples_list[i])
+                                                  self._columns[i], self.current_tr_records[i])
                 motif = curr_ro.hm_record.motif
                 added = False
                 for rc in record_cluster_list:
@@ -343,13 +350,7 @@ class Readers:
                 except StopIteration:
                     new_records.append(None)
             else:
-                if prev_records[idx] is None:
-                    new_records.append(None)
-                else:
-                    new_records.append(
-                        trh.HarmonizeRecord(self.vcfwrappers[idx].vcftype,
-                                            prev_records[idx].vcfrecord)
-                    )
+                new_records.append(rec)
         self.current_tr_records = new_records
 
 
@@ -437,24 +438,10 @@ class Writer:
         INFO = ";".join(["%s=%s"%(key, INFO_DICT[key]) for key in INFO_DICT])
         FORMAT = ['GT','GB', 'NCOPY','EXP','SCORE','GTS','ALS','INPUTS']
 
-        SAMPLE_DATA=[]
-        raw_calls = rcres.record_cluster.GetRawCalls()
-        for sample in rcres.record_cluster.samples:
-            SAMPLE_DATA.append(':'.join(
-                [rcres.GetSampleGT(sample),
-                 rcres.GetSampleGB(sample),
-                 rcres.GetSampleNCOPY(sample),
-                 rcres.GetExpandedFlag(sample),
-                 rcres.GetSampleScore(sample),
-                 rcres.GetSampleGTS(sample),
-                 rcres.GetSampleALS(sample),
-                 raw_calls[sample]
-                ]
-                ))
-        self.vcf_writer.write('\t'.join([CHROM, str(POS), RECID,
-            REF, ",".join(ALTS), QUAL, FILTER, INFO,
-            ':'.join(FORMAT),
-            '\t'.join(SAMPLE_DATA)]) + '\n')
+        fields = [CHROM, str(POS), RECID, REF, ",".join(ALTS), QUAL, FILTER, INFO, ':'.join(FORMAT)]
+        fields.extend(rcres.SampleFields())
+        self.vcf_writer.write('\t'.join(fields) + '\n')
+
     def Close(self):
         r"""
         Close the writer file object

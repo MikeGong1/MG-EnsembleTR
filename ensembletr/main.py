@@ -49,6 +49,7 @@ def main(args):
                 recresolver = recordcluster.RecordResolver(rc)
                 if recresolver.Resolve():
                     writer.WriteRecord(recresolver)
+                del recresolver  # Release this locus before loading more caller records.
             recnum += 1
             readers.goToNext(rc.vcf_types)
         if args.end_after != -1 and recnum >= args.end_after:

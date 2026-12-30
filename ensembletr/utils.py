@@ -3,6 +3,7 @@ Various utilities used by EnsembleTR
 """
 
 import math
+from functools import lru_cache
 import trtools.utils.utils as utils
 
 IUPAC_map_dict = {'R': ['A', 'G'], 'Y': ['C', 'T'], 'S': ['G', 'C'],
@@ -65,32 +66,45 @@ def CalcEHAlleleScore(conf_inv, allele):
     return 1/math.exp(4 * (dist) / int(allele))
 
 
+_COMPLEMENT = str.maketrans("ACGT", "TGCA")
+
+
+@lru_cache(maxsize=4096)
 def MotifEquality(motif_1, motif_2):
-    r"""
-    Compute if two motifs are equal to each other, considering IUPAC characters
-    This code computes the list of all possible sequences that each motif can be
-    then returns True if there is any overlap between the set of sequences for motif_1
-    and motif_2.
+    """Return the first common canonical motif in left expansion order."""
+    if len(motif_1) != len(motif_2) or not motif_1:
+        return False, None
+    left = ["".join(IUPAC_map_dict.get(c, c.upper())) for c in motif_1]
+    right = ["".join(IUPAC_map_dict.get(c, c.upper())) for c in motif_2]
+    # TRTools also validates the alphabet when canonicalizing concrete motifs.
+    first = utils.GetCanonicalMotif("".join(c[0] for c in left))
+    second = utils.GetCanonicalMotif("".join(c[0] for c in right))
+    if first == second:
+        return True, first
+    if all(len(c) == 1 for c in left + right):
+        return False, None
 
-    Parameters
-    ----------
-    motif_1 : str
-       first motif
-    motif_2 : str
-       second motif
-
-    Returns
-    -------
-    Equality : bool, mutual motif
-    """
-    if len(motif_1) != len(motif_2):
-        return False,None
-    potential_sequences_1 = [utils.GetCanonicalMotif(motif) for motif in GetAllPossibleSequences(motif_1)]
-    potential_sequences_2 = [utils.GetCanonicalMotif(motif) for motif in GetAllPossibleSequences(motif_2)]
-    for seq1 in potential_sequences_1:
-        if seq1 in potential_sequences_2:
-            return True, seq1
-    return False, None
+    # For each rotation on each strand, choose the earliest allowed base at
+    # each position. Compare ranks in the original (not alphabetical) order.
+    best = None
+    reverse = [c.translate(_COMPLEMENT) for c in reversed(right)]
+    for strand in (right, reverse):
+        for offset in range(len(strand)):
+            rank = []
+            for bases, allowed in zip(left, strand[offset:] + strand[:offset]):
+                for i, base in enumerate(bases):
+                    if base in allowed:
+                        rank.append(i)
+                        break
+                else:
+                    break
+            else:
+                if best is None or rank < best:
+                    best = rank
+    if best is None:
+        return False, None
+    match = "".join(bases[i] for bases, i in zip(left, best))
+    return True, utils.GetCanonicalMotif(match)
 
 
 def GetAllPossibleSequences(motif):

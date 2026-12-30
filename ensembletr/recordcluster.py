@@ -4,10 +4,10 @@ Classes to keep track of mergeable records
 
 import trtools.utils.tr_harmonizer as trh
 from collections import defaultdict
-from enum import Enum
+from itertools import combinations
+from functools import cached_property, lru_cache
 import networkx as nx
 import numpy as np
-import math
 import sys
 
 from . import utils as utils
@@ -20,6 +20,40 @@ convert_type_to_idx = {trh.VcfTypes.advntr: 0,
                        trh.VcfTypes.gangstr: 3,
                        }
 
+class SampleColumns:
+    """Index one reader's actual sample order, retaining list.index semantics."""
+
+    def __init__(self, samples, output=None):
+        self.names = samples
+        self.output = output
+        self.order = None
+        if output is not None:
+            order = tuple(map(self._positions().get, output))
+            if None not in order:
+                self.order = order
+
+    def _positions(self):
+        by_name = {}
+        for i, sample in enumerate(self.names):
+            by_name.setdefault(sample, i)
+        return by_name
+
+    @cached_property
+    def by_name(self):
+        return self._positions()
+
+    def indices(self, samples):
+        if samples is self.output and self.order is not None:
+            return self.order
+        return map(self.index, samples)
+
+    def index(self, sample):
+        try:
+            return self.by_name[sample]
+        except KeyError:
+            raise ValueError(f"{sample!r} is not in list") from None
+
+
 class RecordObj:
     r"""
     Main object to store a VCF record and associated metadata
@@ -30,11 +64,15 @@ class RecordObj:
        VCF record for the object
     vcf_type: trh.TRRecordHarmonizer.vcftype
        Type of the VCF file
+    vcf_samples: list or SampleColumns
+       Names in the actual reader order, or a shared index of those names.
+    harmonized: trh.TRRecord, optional
+       The same record, if already harmonized by Readers.
     """
-    def __init__(self, rec, vcf_type, vcf_samples):
+    def __init__(self, rec, vcf_type, vcf_samples, harmonized=None):
         self.cyvcf2_record = rec
         self.vcf_type = vcf_type
-        self.hm_record = trh.HarmonizeRecord(vcf_type, rec)
+        self.hm_record = harmonized if harmonized is not None else trh.HarmonizeRecord(vcf_type, rec)
         # Closed, one-based span of the alleles used below. HipSTR may
         # include flanks outside INFO/START and INFO/END in its full alleles.
         self.pos = rec.POS
@@ -49,7 +87,38 @@ class RecordObj:
         self.motif = self.hm_record.motif
         self.prepend_seq = ''
         self.append_seq = ''
-        self.vcf_samples = vcf_samples
+        self.columns = (vcf_samples if isinstance(vcf_samples, SampleColumns)
+                        else SampleColumns(vcf_samples))
+        self.vcf_samples = self.columns.names
+        self._call_strings = {}
+        self._eh_scores = {}
+
+    @cached_property
+    def _diploid(self):
+        # cyvcf2's packed representation pads mixed ploidy and uses int16.
+        # Only use it when both indices can be encoded without loss.
+        if len(self.hm_record.alt_alleles) > np.iinfo(np.int16).max:
+            return None
+        genotype = self.cyvcf2_record.genotype
+        if genotype is None:
+            return None
+        gt = genotype.array()
+        # Padded missing calls are ignored. A called haploid must keep
+        # cyvcf2's original list representation, including its phase bit.
+        if gt.shape[1] == 3 and not np.any((gt[:, 0] != -1) & (gt[:, 1] == -2)):
+            return gt[:, :2]
+        return None
+
+    @cached_property
+    def genotypes(self):
+        return self.cyvcf2_record.genotypes
+
+    @cached_property
+    def _quality(self):
+        # cyvcf2 materializes the entire column even for one sample.
+        if self.vcf_type == trh.VcfTypes.eh:
+            return (self.cyvcf2_record.format("REPCI"), self.cyvcf2_record.format("REPCN"))
+        return self.cyvcf2_record.format("ML" if self.vcf_type == trh.VcfTypes.advntr else "Q")
 
     def GetCalledAlleles(self):
         r"""
@@ -61,8 +130,13 @@ class RecordObj:
         al_idx : set of int
             Set of called alleles (based on REF/ALT fields)
         """
+        if self._diploid is not None:
+            # As in the scalar loop, insert alleles in reader order and keep
+            # the second allele even for a partial call such as 0/.
+            valid = self._diploid[self._diploid[:, 0] != -1]
+            return set(valid.ravel().tolist())
         al_idx = set()
-        for call in self.hm_record.vcfrecord.genotypes:
+        for call in self.genotypes:
             if call[0] != -1 and len(call) == 3:
                 al_idx.add(call[0])
                 al_idx.add(call[1])
@@ -83,8 +157,8 @@ class RecordObj:
            Corresponds to the genotype alleles and phasing
            (based on cyvcf2 representation)
         """
-        samp_idx = self.vcf_samples.index(sample)
-        return self.cyvcf2_record.genotypes[samp_idx]
+        samp_idx = self.columns.index(sample)
+        return self.genotypes[samp_idx]
 
     def GetSampleString(self, sample):
         r"""
@@ -102,19 +176,17 @@ class RecordObj:
             Caller is one of gangstr/hipstr/eh/advntr
             Alleles are given in copy number        
         """
-        samp_call = self.GetROSampleCall(sample)
-        if samp_call is None or samp_call[0] == -1:
-            sampdata = "."
-        else:
-            call_ncopy_list = []
-            for idx in samp_call[0:2]:
-                if idx == 0:
-                    call_ncopy_list.append(str(round(self.hm_record.ref_allele_length,2)))
-                else:
-                    call_ncopy_list.append(str(round(self.hm_record.alt_allele_lengths[idx - 1],2)))
-            sampdata = ",".join(call_ncopy_list)
-        callstr = "%s=%s"%(self.vcf_type.name, sampdata)
-        return callstr
+        return self._call_string(self.GetROSampleCall(sample))
+
+    def _call_string(self, call):
+        if call is None or call[0] == -1:
+            return self.vcf_type.name + "=."
+        key = (call[0], call[1])
+        if key not in self._call_strings:
+            hm = self.hm_record
+            lengths = (hm.ref_allele_length if i == 0 else hm.alt_allele_lengths[i - 1] for i in key)
+            self._call_strings[key] = self.vcf_type.name + "=" + ",".join(str(round(x, 2)) for x in lengths)
+        return self._call_strings[key]
 
     def GetScore(self, sample):
         r"""
@@ -134,20 +206,58 @@ class RecordObj:
         score : float
            Indicates confidence in the call (0=low, 1=high)      
         """
-        samp_idx = self.vcf_samples.index(sample)
-        if self.vcf_type == trh.VcfTypes.advntr:
-            return min(self.cyvcf2_record.format('ML')[samp_idx][0], 1)
-        elif self.vcf_type in [trh.VcfTypes.hipstr, trh.VcfTypes.gangstr]:
-            return min(self.cyvcf2_record.format('Q')[samp_idx][0], 1)  # Sometimes GangSTR Q is slightly more than 1
-        elif self.vcf_type == trh.VcfTypes.eh:
-            REPCI = self.cyvcf2_record.format('REPCI')[samp_idx]
-            REPCN = self.cyvcf2_record.format('REPCN')[samp_idx]
-            if REPCI == "." or REPCN == ".":
-                return 0
-            length = len(self.cyvcf2_record.INFO['RU'])
-            return utils.GetEHScore(REPCI, REPCN, length)
+        i = self.columns.index(sample)
+        if self.vcf_type == trh.VcfTypes.eh:
+            intervals, copies = self._quality
+            return self._eh_score(intervals[i], copies[i])
+        if self.vcf_type in convert_type_to_idx:
+            return min(self._quality[i][0], 1)
+        return 0
+
+    def _eh_score(self, intervals, copies):
+        if intervals == "." or copies == ".":
+            return 0
+        key = intervals, copies
+        value = self._eh_scores.get(key)
+        if value is None:
+            value = utils.GetEHScore(intervals, copies, len(self.cyvcf2_record.INFO["RU"]))
+            # Invalid CN returns an integer zero and prints once per occurrence.
+            if isinstance(value, float):
+                self._eh_scores[key] = value
+        return value
+
+    def _packed_gt(self):
+        # Zero represents a missing call, including a padded missing haploid.
+        # Widen before shifting: the largest int16 allele plus one
+        # would set the sign bit of a signed 32-bit packed key.
+        pairs = self._diploid.astype(np.int64) + 1
+        keys = (pairs[:, 0] << 16) | pairs[:, 1]
+        keys[pairs[:, 0] == 0] = 0
+        return keys
+
+    def sample_calls(self, samples):
+        """Use one integer key per diploid call without changing allele order."""
+        order = self.columns.indices(samples)
+        if self._diploid is not None:
+            keys = self._packed_gt()
+            return map(keys.tolist().__getitem__, order)
+        return map(tuple, map(self.genotypes.__getitem__, order))
+
+    def sample_scores(self, samples):
+        order = self.columns.indices(samples)
+        if self.vcf_type == trh.VcfTypes.eh:
+            intervals, copies = self._quality
+            for i in order:
+                yield self._eh_score(intervals[i], copies[i])
         else:
-            return 0 # shouldn't happen
+            quality = self._quality[:, 0]
+            for i in order:
+                value = quality[i]
+                if value != value:  # use a single key for missing scores
+                    yield None
+                else:
+                    yield 1 if value > 1 else value
+
 
 class RecordCluster:
     r"""
@@ -173,12 +283,16 @@ class RecordCluster:
         self.record_objs = recobjs
         self.first_pos = -1
         self.last_pos = -1
+        self.last_end = -1
         self.chrom = recobjs[0].cyvcf2_record.CHROM
         self.update(motif)
-        self.hipstr_allele_frequency = {}
-        for ro in self.record_objs:
-            if ro.vcf_type.name == "hipstr":
-                self.hipstr_allele_frequency = self.GetHipSTR_freqs(ro)
+        # Only initial records contributed frequencies in the original code.
+        # Do not include HipSTR added later by AppendRecordObject.
+        self._hipstr = next((ro for ro in reversed(recobjs) if ro.vcf_type == trh.VcfTypes.hipstr), None)
+
+    @cached_property
+    def hipstr_allele_frequency(self):
+        return self.GetHipSTR_freqs(self._hipstr) if self._hipstr is not None else {}
 
     def GetHipSTR_freqs(self, ro):
         freqs = defaultdict(int)
@@ -211,13 +325,16 @@ class RecordCluster:
         Extends all alleles to the maximum region
         spanned by all records in the cluster.
         """
-        self.first_pos = min([rec.pos for rec in self.record_objs])
-        self.last_end = max(rec.end for rec in self.record_objs)
+        first = min(rec.pos for rec in self.record_objs)
+        last = max(rec.end for rec in self.record_objs)
+        same_span = first == self.first_pos and last == self.last_end
+        self.first_pos, self.last_end = first, last
         self.motif = mutual_motif.upper()
 
         print(
             f"Analysing record cluster ranged in {self.record_objs[0].cyvcf2_record.CHROM}:{self.first_pos}-{self.last_end}.")
-        self.reference_sequence = self.fasta[self.chrom][self.first_pos - 1:self.last_end].seq.upper()
+        if not same_span:
+            self.reference_sequence = self.fasta[self.chrom][first - 1:last].seq.upper()
         if len(self.reference_sequence) != self.last_end - self.first_pos + 1:
             raise ValueError(f"Incomplete FASTA interval {self.chrom}:{self.first_pos}-{self.last_end}")
         for rec in self.record_objs:
@@ -452,6 +569,12 @@ class ClusterGraph:
                                         self.graph.subgraph(sorted_ccs[i]).copy()) \
                                     for i in range(len(sorted_ccs))]
 
+        self._nodes = {}
+        for node in self.graph.nodes:
+            self._nodes.setdefault((node.GetVCFType(), node.al_idx), node)
+        self._components = {node: i for i, cc in enumerate(self.connected_comps)
+                            for node in cc.subgraph}
+
     def BuildGraph(self):
         r"""
         Build the allele graph
@@ -463,16 +586,14 @@ class ClusterGraph:
         for al in allele_list:
             graph.add_node(al)
 
-        # Add edges between nodes of equivalent size
-        # from different methods
-        for nd1 in graph.nodes():
-            for nd2 in graph.nodes():
-                if nd1 == nd2:
-                    continue
-                if nd1.allele_size == nd2.allele_size \
-                        and not graph.has_edge(nd1, nd2) \
-                        and nd1.GetVCFType() != nd2.GetVCFType():
-                    graph.add_edge(nd1, nd2)
+        # Pairs within a size bucket retain the original neighbor order.
+        by_size = defaultdict(list)
+        for node in allele_list:
+            by_size[node.allele_size].append(node)
+        for group in by_size.values():
+            for left, right in combinations(group, 2):
+                if left.GetVCFType() != right.GetVCFType():
+                    graph.add_edge(left, right)
         return graph
 
     def GetAlleleList(self):
@@ -489,24 +610,57 @@ class ClusterGraph:
         return alist
 
     def GetNodeObject(self, vcf_type, al_idx):
-        for allele in self.graph.nodes:
-            if allele.GetVCFType() == vcf_type and allele.al_idx == al_idx:
-                return allele
-        return None
+        return self._nodes.get((vcf_type, al_idx))
 
     def GetSubgraphIndexForNode(self, node):
-        if node is None:
-            return None
-        for i in range(len(self.connected_comps)):
-            if node in self.connected_comps[i].subgraph:
-                return i
-        return None
+        return self._components.get(node)
 
     def GetSubgraphSize(self, ccid):
         if ccid < 0 or ccid >= len(self.connected_comps):
             return None
         return len(self.connected_comps[ccid].subgraph.nodes())
         
+
+
+class _Outcome:
+    """A selected allele pair and its evidence, shared within a single locus."""
+    __slots__ = ("pair", "methods", "counts", "raw", "empty", "prefix", "suffix")
+
+    def __init__(self, pair, methods, counts, raw):
+        self.pair, self.methods, self.counts, self.raw = pair, methods, counts, raw
+        self.empty = any(pa.al_idx != 0 and not pa.allele_sequence for pa in pair)
+
+    def format(self, table, ref):
+        if not self.pair or self.empty:
+            self.prefix = ".:.:.:.:"
+            gts = als = "."
+        else:
+            calls = [table[pa.allele_sequence if pa.al_idx else ref] for pa in self.pair]
+            self.prefix = ":".join(("/".join(c[0] for c in calls),
+                                    "/".join(c[1] for c in calls),
+                                    ",".join(c[2] for c in calls),
+                                    "/".join("1" if pa.exp_flag else "0" for pa in self.pair))) + ":"
+            gts = "|".join(map(str, self.methods))
+            als = ",".join(f"{k}|{v}" for k, v in self.counts.items())
+        self.suffix = ":" + ":".join((gts, als, self.raw))
+        self.raw = None
+
+    def field(self, score):
+        text = "." if self.empty or score == -1 else str(score)
+        return self.prefix + text + self.suffix
+
+    def genotype(self):
+        return dict(zip(("GT", "GB", "NCOPY", "EXP"), self.prefix.split(":")))
+
+
+class _Call:
+    """One exact combination of resolved alleles and rounded sample score."""
+    __slots__ = ("outcome", "score", "field")
+
+    def __init__(self, outcome, score):
+        self.outcome = outcome
+        self.score = score
+        self.field = None
 
 
 class RecordResolver:
@@ -528,92 +682,198 @@ class RecordResolver:
        Key=sample, Value=resolution score
        (i.e. all callers agreed)
     """
+    _sample_views = ("resolved_prealleles", "resolution_method", "allele_support",
+                     "empty_call", "sample_to_info")
+
     def __init__(self, rc):
         self.record_cluster = rc
         self.rc_graph = ClusterGraph(rc)
         self.resolved = False
 
-        # Get set after resolving
-        self.resolved_prealleles = {}
-        self.resolution_score = {}
-        self.allele_support = {}
-        self.resolution_method = {}
-        self.empty_call = {}
-        self.ref = self.record_cluster.reference_sequence
+        self.ref = rc.reference_sequence
         self.alts = []
-        self.sample_to_info = {} # sample -> GT, NCOPY
         self.nocall = False
+        self._calls = {}
 
     def Resolve(self):
-        resolved_prealleles = {}
-        resolution_score = {}
-        resolution_methods = {}
-        allele_supports = {}
-        for sample in self.record_cluster.samples:
-            samp_call = self.record_cluster.GetSampleCall(sample)
-            samp_qual_scores = self.record_cluster.GetQualScore(sample)
-            resolved_connected_comp_ids, resolved_methods, score, allele_support = \
-                self.GetConnectedCompForSingleCall(samp_call, samp_qual_scores)
-            resolution_score[sample] = score
-            resolution_methods[sample] = resolved_methods
-            resolved_prealleles[sample] = self.ResolveSequenceForSingleCall(resolved_connected_comp_ids, samp_call,
-                                                                            sample, self.record_cluster.hipstr_allele_frequency)
-            allele_supports[sample] = allele_support
-        self.resolved_prealleles = resolved_prealleles
-        self.resolution_score = resolution_score
-        self.allele_support = allele_supports
-        self.resolution_method = resolution_methods
-        self.update()
+        cluster = self.record_cluster
+        methods = [rec.vcf_type for rec in cluster.record_objs]
+        if len(set(methods)) != len(methods) and cluster.samples:
+            cluster.GetSampleCall(cluster.samples[0])  # preserve duplicate caller error
+
+        for name in self._sample_views:
+            self.__dict__.pop(name, None)
+        self.__dict__.pop("_outcomes", None)
+        self.__dict__.pop("resolution_score", None)
+        self._calls = {}
+        self._resolve_samples(cluster, methods)
+        self._format_outcomes(call.outcome for call in self._calls.values())
         self.resolved = True
-        return self.resolved
-   
-    def update(self):
-        # Preserve first-seen ALT order, but only emit alleles used by a called GT.
+        return True
+
+    def _resolve_samples(self, cluster, methods):
+        # Genotype patterns determine votes, support counts, and INPUTS. The
+        # score depends only on the grouping of voters and the ordered scores.
+        layouts = {}
+        votes = []
+        unanimous = []
+
+        # All caches are per locus. Eviction only repeats the same calculation.
+        @lru_cache(maxsize=512)
+        def pattern(gts):
+            gts = tuple(((g >> 16) - 1, (g & 0xffff) - 1) if isinstance(g, int) else g for g in gts)
+            gt = dict(zip(methods, gts))
+            groups, counts = self._group_calls(gt)
+            # Two allele pairs can have the same vote pattern but different
+            # sequence choices. Share scores, not the chosen prealleles.
+            layout = tuple(tuple(group) for group in groups.values())
+            index = layouts.setdefault(layout, len(layouts))
+            if index == len(votes):
+                votes.append(dict(enumerate(layout)))
+                unanimous.append(tuple(methods.index(m) for m in layout[0]) if len(layout) == 1 else ())
+            raw = "|".join(r._call_string(c) for r, c in zip(cluster.record_objs, gts))
+            return index, tuple(groups), gt, counts, raw, {}
+
+        # A capped Q is a Python int. NumPy scores of equal value can round
+        # differently after addition, so numeric cache keys must retain types.
+        @lru_cache(maxsize=512, typed=True)
+        def choose(layout, *scores):
+            if not votes[layout]:
+                return None, -1
+            if unanimous[layout]:
+                # One pair can win without building a score map. Keep both
+                # sums, division, and int zero as in ResolveScore: replacing
+                # the normalized weight with 1 changes scalar types.
+                total = peak = 0
+                for i in unanimous[layout]:
+                    q = scores[i]
+                    if q is None:
+                        raise KeyError(methods[i])
+                    total += q
+                    if q > peak:
+                        peak = q
+                weight = total / (0 + total) if total != 0 else 0
+                winner, score = 0, weight * peak
+            else:
+                quality = {m: q for m, q in zip(methods, scores) if q is not None}
+                winner, score = self.ResolveScore(quality, votes[layout])
+            assert self.TestScore(score)
+            return winner, round(score, 2)
+
+        def resolve(sample, gts, scores):
+            index, choices, gt, counts, raw, winners = pattern(gts)
+            winner, score = choose(index, *scores)
+            if winner not in winners:
+                ids = choices[winner] if winner is not None else ()
+                pair = self.ResolveSequenceForSingleCall(ids, gt, sample, None)
+                support = self._support(votes[index][winner]) if ids else []
+                winners[winner] = _Outcome(pair, support, counts, raw)
+            return _Call(winners[winner], score)
+
+        records = cluster.record_objs
+        calls = self._calls
+        if all(r.vcf_type != trh.VcfTypes.eh and r._diploid is not None
+               and r.columns.order is not None and cluster.samples is r.columns.output
+               and r._quality is not None and r._quality.dtype == np.float32 for r in records):
+            # Each key holds an ordered genotype plus the exact Q/ML bits.
+            # Read scalars in the original order on cache misses. The key
+            # includes every input to the vote, including capped/missing Q.
+            def keys(r):
+                packed = (r._packed_gt().astype(np.uint64) << 32) | r._quality[:, 0].view(np.uint32)
+                return map(packed.tolist().__getitem__, r.columns.order)
+
+            quality = [(r._quality[:, 0], r.columns.order) for r in records]
+
+            @lru_cache(maxsize=512)
+            def combined(row):
+                # index and sample are the current column. Equal rows carry
+                # identical input bits; sample names only label error messages.
+                scores = []
+                for values, order in quality:
+                    q = values[order[index]]
+                    scores.append(None if q != q else (1 if q > 1 else q))
+                return resolve(sample, tuple(k >> 32 for k in row), scores)
+
+            for index, (sample, row) in enumerate(zip(cluster.samples, zip(*map(keys, records)))):
+                calls[sample] = combined(row)
+        else:
+            genotypes = zip(*(rec.sample_calls(cluster.samples) for rec in records))
+            qualities = zip(*(rec.sample_scores(cluster.samples) for rec in records))
+            for sample, gts, scores in zip(cluster.samples, genotypes, qualities):
+                calls[sample] = resolve(sample, gts, scores)
+
+    @cached_property
+    def _outcomes(self):
+        return {s: c.outcome for s, c in self._calls.items()}
+
+    @cached_property
+    def resolution_score(self):
+        return {s: c.score for s, c in self._calls.items()}
+
+    def _format_outcomes(self, columns):
         used = {}
-        for sample, pair in self.resolved_prealleles.items():
-            self.empty_call[sample] = any(pa.al_idx != 0 and pa.allele_sequence == "" for pa in pair)
-            for pa in pair:
+        # First appearance of an ALT counts even in a call containing an empty allele.
+        outcomes = dict.fromkeys(columns)
+        self.nocall = not any(o.pair for o in outcomes)
+        for outcome in outcomes:
+            for pa in outcome.pair:
                 seq = pa.allele_sequence
                 if pa.al_idx != 0 and seq and seq != self.ref:
-                    used[seq] = used.get(seq, False) or not self.empty_call[sample]
+                    used[seq] = used.get(seq, False) or not outcome.empty
         self.alts = [seq for seq, called in used.items() if called]
-
-        if not any(self.resolved_prealleles.values()):
-            self.nocall = True
-        # Use the same REF/ALT table as GT, including any flanking bases.
         period = len(self.record_cluster.motif)
-        ncopy_by_gt = [str(round(len(seq) / period, 2)) for seq in [self.ref] + self.alts]
+        table = {seq: (str(i), str(len(seq) - len(self.ref)), str(round(len(seq) / period, 2)))
+                 for i, seq in enumerate([self.ref] + self.alts)}
+        for outcome in outcomes:
+            outcome.format(table, self.ref)
 
-        # Now update other info. need all alts for this
-        for sample in self.resolved_prealleles:
-            self.sample_to_info[sample] = {}
-            GT_list = []
-            GB_list = []
-            NCOPY_list = []
-            Expanded = []
-            pair = self.resolved_prealleles[sample] if not self.empty_call[sample] else ()
-            for pa in pair:
-                if pa.exp_flag:
-                    Expanded.append("1")
-                else:
-                    Expanded.append("0")
-                if pa.al_idx != 0 and pa.allele_sequence != self.ref:
-                    allele_index = self.alts.index(pa.allele_sequence) + 1
-                    GB_list.append(str(len(pa.allele_sequence) - len(self.ref)))
-                else:
-                    allele_index = 0
-                    GB_list.append('0')
-                GT_list.append(str(allele_index))
-                NCOPY_list.append(ncopy_by_gt[allele_index])
-            if len(GT_list) == 0 or self.empty_call[sample]:
-                GT_list = ['.']
-                NCOPY_list = ['.']
-                GB_list = ['.']
-                Expanded = ['.']
-            self.sample_to_info[sample]["GT"] = '/'.join(GT_list)
-            self.sample_to_info[sample]["GB"] = '/'.join(GB_list)
-            self.sample_to_info[sample]["NCOPY"] = ','.join(NCOPY_list)
-            self.sample_to_info[sample]["EXP"] = '/'.join(Expanded)
+    def update(self):
+        """Rebuild the genotype table after manually changing resolved alleles."""
+        by_sample = {s: _Outcome(pair, [], {}, "") for s, pair in self.resolved_prealleles.items()}
+        self._format_outcomes(by_sample.values())
+        self.empty_call = {s: o.empty for s, o in by_sample.items()}
+        self.sample_to_info = {s: o.genotype() for s, o in by_sample.items()}
+
+    # Materialize the public, mutable per-sample dictionaries only on demand.
+    @cached_property
+    def resolved_prealleles(self):
+        return {s: list(o.pair) for s, o in self._outcomes.items()}
+
+    @cached_property
+    def resolution_method(self):
+        return {s: list(o.methods) for s, o in self._outcomes.items()}
+
+    @cached_property
+    def allele_support(self):
+        return {s: o.counts.copy() for s, o in self._outcomes.items()}
+
+    @cached_property
+    def empty_call(self):
+        return {s: o.empty for s, o in self._outcomes.items()}
+
+    @cached_property
+    def sample_to_info(self):
+        return {s: o.genotype() for s, o in self._outcomes.items()}
+
+    def SampleFields(self):
+        # API clients can edit the per-sample dictionaries after resolving.
+        if any(name in self.__dict__ for name in self._sample_views):
+            raw = self.record_cluster.GetRawCalls()
+            for sample in self.record_cluster.samples:
+                yield ":".join((self.GetSampleGT(sample), self.GetSampleGB(sample),
+                                self.GetSampleNCOPY(sample), self.GetExpandedFlag(sample),
+                                self.GetSampleScore(sample), self.GetSampleGTS(sample),
+                                self.GetSampleALS(sample), raw[sample]))
+            return
+        calls = self._calls
+        for sample in self.record_cluster.samples:
+            call = calls[sample]
+            if "resolution_score" in self.__dict__:
+                yield call.outcome.field(self.resolution_score[sample])
+                continue
+            if call.field is None:
+                call.field = call.outcome.field(call.score)
+            yield call.field
 
     def GetSampleScore(self, sample):
         if self.resolution_score[sample] == -1 or self.empty_call[sample]:
@@ -668,37 +928,33 @@ class RecordResolver:
         allele_size_support: dict
             Key=bp diff of allele and the ref genome, Value=number of times we saw this allele.
         """
-        method_cc = defaultdict(list)  # methods supporting each pair of CCID
-        method_dict = {"advntr": [1, 0, 0, 0], "eh": [0, 1, 0, 0], "hipstr": [0, 0, 1, 0], "gangstr": [0, 0, 0, 1]}
-        allele_size_support = {}
-        for method in samp_call:
-                # check for no calls
-                if samp_call[method][0] == -1:
-                        continue  # no call
-                # Get the IDs of supported connected components
-                ccids = []
-                for i in [0, 1]:
-                        node = self.rc_graph.GetNodeObject(method, samp_call[method][i])
-                        ccid = self.rc_graph.GetSubgraphIndexForNode(node)
-                        ccids.append(ccid)
-                        allele_size_support[node.allele_size] = allele_size_support.get(node.allele_size, 0) + 1
-
-                ccids.sort()
-                ccids = (ccids[0],ccids[1])
-                method_cc[ccids].append(method)
-
-        if len(method_cc) == 0:  # no call across all methods
+        groups, counts = self._group_calls(samp_call)
+        if not groups:
             return [], [], -1, {}
-        ret_cc_ids, score = self.ResolveScore(samp_qual_scores, method_cc)
-        assert(self.TestScore(score))
+        ids, score = self.ResolveScore(samp_qual_scores, groups)
+        assert self.TestScore(score)
+        return list(ids), self._support(groups[ids]), round(score, 2), counts
 
-        ret_sup_methods = [method.value for method in method_cc[ret_cc_ids]]
-        sup_method = [0, 0, 0, 0]
-        for method in ret_sup_methods:
-                sup_method = [sum(x) for x in zip(sup_method, method_dict[method])] 
-        return list(ret_cc_ids), sup_method, round(score, 2), allele_size_support
+    def _group_calls(self, samp_call):
+        groups = defaultdict(list)
+        counts = {}
+        for method, call in samp_call.items():
+            if call[0] == -1:
+                continue
+            ids = []
+            for idx in call[:2]:
+                node = self.rc_graph.GetNodeObject(method, idx)
+                ids.append(self.rc_graph.GetSubgraphIndexForNode(node))
+                counts[node.allele_size] = counts.get(node.allele_size, 0) + 1
+            groups[tuple(sorted(ids))].append(method)
+        return groups, counts
 
-
+    @staticmethod
+    def _support(methods):
+        support = [0, 0, 0, 0]
+        for method in methods:
+            support[convert_type_to_idx[method]] += 1
+        return support
 
     def ResolveScore(self, samp_qual_scores, method_cc):
         r"""
@@ -795,10 +1051,6 @@ class RecordResolver:
 
     def ResolveHipSTRcall(self, connected_comp, resolved_prealleles, pre_allele_list, samp_call,
                           sample, hipstr_allele_frequency):
-        other_callers = list(connected_comp.uniq_callers)
-        other_callers.remove(trh.VcfTypes.hipstr)
-        other_callers.insert(0, trh.VcfTypes.hipstr)
-
         call = samp_call[trh.VcfTypes.hipstr]
         added_alleles = 0
         for al_idx in call[0:2]:
@@ -806,6 +1058,8 @@ class RecordResolver:
                 pre_allele_list.append(resolved_prealleles[al_idx])
                 added_alleles += 1
         if added_alleles == 0:
+            if hipstr_allele_frequency is None:
+                hipstr_allele_frequency = self.record_cluster.hipstr_allele_frequency
             max_freq_hipstr = 0
             max_freq_pa = ""
             for key in resolved_prealleles:
