@@ -4,9 +4,9 @@ message: |
   A deep population reference panel of tandem repeat variation. Nature Communications, 2023.
   https://doi.org/10.1038/s41467-023-42278-3
 type: software
-title: "MGEnsembleTR"
+title: "MG-EnsembleTR"
 authors:
   - name: "MikeGong1"
-repository-code: "https://github.com/MikeGong1/MGEnsembleTR"
-commit: "45fe72110eb43be8004e826da27604ce0437d1e3"
-url: "https://github.com/MikeGong1/MGEnsembleTR/tree/45fe72110eb43be8004e826da27604ce0437d1e3"
+repository-code: "https://github.com/MikeGong1/MG-EnsembleTR"
+version: "1.0.0"
+url: "https://github.com/MikeGong1/MG-EnsembleTR/releases/tag/v1.0.0"
