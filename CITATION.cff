@@ -1,5 +1,8 @@
 cff-version: 1.2.0
-message: "Please cite this software and the original papers listed in the README."
+message: |
+  Please cite this software revision and the original research.
+  A deep population reference panel of tandem repeat variation. Nature Communications, 2023.
+  https://doi.org/10.1038/s41467-023-42278-3
 type: software
 title: "MGEnsembleTR"
 authors:
